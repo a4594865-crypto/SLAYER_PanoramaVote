@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
@@ -6,7 +8,6 @@ using CounterStrikeSharp.API.Modules.UserMessages;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Timers;
-
 
 namespace PanoramaVote;
 
@@ -41,17 +42,15 @@ public class YesNoVoteInfo
     public int yes_votes;                // Number of votes for yes
     public int no_votes;                 // Number of votes for no
     public int num_clients;              // Number of clients who could vote
-    //public int[,] clientInfo = new int[MAXPLAYERS, 2];  // Client voting info, user VOTEINFO_CLIENT_ defines. Anything >= [num_clients] is VOTE_NOTINCLUDED, VOTE_UNCAST = client didn't vote
     public Dictionary<int, (int, int)> clientInfo = new Dictionary<int, (int, int)>();
 }
+
 public class VoteConstants
 {
     public const int VOTE_CALLER_SERVER = 99;
     public const int VOTE_NOTINCLUDED = -1;
     public const int VOTE_UNCAST = 5;
     public const int MAXPLAYERS = 64;
-    //public const int VOTEINFO_CLIENT_SLOT = 0;
-    //public const int VOTEINFO_CLIENT_ITEM = 1;
 }
 
 public delegate void YesNoVoteHandler(YesNoVoteAction action, int param1, int param2);
@@ -64,35 +63,40 @@ public class CPanoramaVote
     private YesNoVoteHandler? m_VoteHandler = null;
     private YesNoVoteResult? m_VoteResult = null;
     private int m_iVoterCount;
-    private int[] m_iVoters = new int[VoteConstants.MAXPLAYERS];
+    private readonly int[] m_iVoters = new int[VoteConstants.MAXPLAYERS];
     private int m_iCurrentVoteCaller;
     private string m_szCurrentVoteTitle = string.Empty;
     private string m_szCurrentVoteDetailStr = string.Empty;
     private CVoteController? VoteController = null;
     private RecipientFilter CurrentVotefilter = new RecipientFilter();
-    private BasePlugin plugin;
+    private CounterStrikeSharp.API.Modules.Timers.Timer? m_VoteTimer = null;
+    private readonly YesNoVoteInfo m_VoteInfo = new YesNoVoteInfo();
+    private readonly BasePlugin plugin;
+
     public CPanoramaVote(BasePlugin basePlugin)
     {
         plugin = basePlugin;
         RegisterCommands(basePlugin);
         Reset();
     }
-    
 
     /// <summary>
     /// Resets the vote state, clearing any ongoing vote information.
     /// </summary>
     private void Reset(CVoteController? voteController = null)
     {
+        m_VoteTimer?.Kill();
+        m_VoteTimer = null;
+
         m_bIsVoteInProgress = false;
         m_VoteHandler = null;
         m_VoteResult = null;
         m_szCurrentVoteTitle = string.Empty;
         m_szCurrentVoteDetailStr = string.Empty;
 
-        if(voteController != null) // Reset the vote controller
+        if (voteController is { IsValid: true })
         {
-            for (int i = 0; i < VoteConstants.MAXPLAYERS; i ++)
+            for (int i = 0; i < VoteConstants.MAXPLAYERS; i++)
             {
                 voteController.VotesCast[i] = (int)CastVote.VOTE_UNCAST;
             }
@@ -104,45 +108,74 @@ public class CPanoramaVote
             voteController.VoteOptionCount[4] = 0;
         }
     }
+
+    /// <summary>
+    /// Clears stale vote state and timers across map changes or plugin unloads.
+    /// </summary>
+    public void ResetOnMapChange()
+    {
+        Reset();
+        VoteController = null;
+        m_iVoterCount = 0;
+        for (int i = 0; i < VoteConstants.MAXPLAYERS; i++)
+        {
+            m_iVoters[i] = -1;
+        }
+        CurrentVotefilter.Clear();
+    }
+
     /// <summary>
     /// Initializes the vote controller if a vote is not already in progress.
     /// </summary>
-    public void Init()
+    public bool Init()
     {
-        if (m_bIsVoteInProgress) return;
+        if (m_bIsVoteInProgress) return false;
 
-        CVoteController pVoteController = Utilities.FindAllEntitiesByDesignerName<CVoteController>("vote_controller").Last();
+        CVoteController? found = null;
+        foreach (var entity in Utilities.FindAllEntitiesByDesignerName<CVoteController>("vote_controller"))
+        {
+            if (entity is { IsValid: true })
+            {
+                found = entity;
+            }
+        }
 
-        if (pVoteController == null) return;
-
-        VoteController = pVoteController;
+        VoteController = found;
+        return VoteController is { IsValid: true };
     }
+
     /// <summary>
     /// Handles the event when a vote is cast by a player.
     /// </summary>
-    /// <param name="pEvent">The game event containing vote information.</param>
     public void VoteCast(GameEvent pEvent)
     {
-        if (VoteController == null || !m_bIsVoteInProgress)
+        if (VoteController is not { IsValid: true } || !m_bIsVoteInProgress)
             return;
 
         if (m_VoteHandler != null)
         {
-            var pVoter = new CCSPlayerController(NativeAPI.GetEventPlayerController(pEvent.Handle,"userid"));
-            if (pVoter == null) return;
-            m_VoteHandler(YesNoVoteAction.VoteAction_Vote, pVoter.Slot, NativeAPI.GetEventInt(pEvent.Handle, "vote_option"));
+            IntPtr voterPtr = NativeAPI.GetEventPlayerController(pEvent.Handle, "userid");
+            if (voterPtr != IntPtr.Zero)
+            {
+                var pVoter = new CCSPlayerController(voterPtr);
+                if (pVoter.IsValid)
+                {
+                    m_VoteHandler(YesNoVoteAction.VoteAction_Vote, pVoter.Slot, NativeAPI.GetEventInt(pEvent.Handle, "vote_option"));
+                }
+            }
         }
-        
+
         UpdateVoteCounts();
         CheckForEarlyVoteClose();
     }
+
     /// <summary>
-    /// Removes a player from the current vote.
+    /// Removes a disconnected player from the current vote and re-checks early close.
     /// </summary>
-    /// <param name="iSlot">The slot of the player to remove from the vote.</param>
     public void RemovePlayerFromVote(int iSlot)
     {
         if (!m_bIsVoteInProgress) return;
+        if (iSlot < 0 || iSlot >= VoteConstants.MAXPLAYERS) return;
 
         bool found = false;
         for (int i = 0; i < m_iVoterCount; i++)
@@ -153,57 +186,80 @@ public class CPanoramaVote
                 m_iVoters[i - 1] = m_iVoters[i];
         }
 
-        if (found)
+        if (!found) return;
+
+        m_iVoterCount--;
+        m_iVoters[m_iVoterCount] = -1;
+
+        if (VoteController is { IsValid: true })
         {
-            m_iVoterCount--;
-            m_iVoters[m_iVoterCount] = -1;
+            int cast = VoteController.VotesCast[iSlot];
+            if (cast >= 0 && cast < 5 && cast != (int)CastVote.VOTE_UNCAST)
+            {
+                if (VoteController.VoteOptionCount[cast] > 0)
+                    VoteController.VoteOptionCount[cast]--;
+
+                VoteController.VotesCast[iSlot] = (int)CastVote.VOTE_UNCAST;
+            }
+
+            VoteController.PotentialVotes = m_iVoterCount;
+            UpdateVoteCounts();
+            CheckForEarlyVoteClose();
         }
     }
+
     /// <summary>
     /// Checks if a player is in the current vote pool.
     /// </summary>
-    /// <param name="iSlot">The slot of the player to check.</param>
-    /// <returns>True if the player is in the vote pool, otherwise false.</returns>
     public bool IsPlayerInVotePool(int iSlot)
     {
         if (!m_bIsVoteInProgress)
             return false;
 
-        if (iSlot < 0 || iSlot > m_iVoterCount)
+        if (iSlot < 0 || iSlot >= VoteConstants.MAXPLAYERS)
             return false;
 
-        return m_iVoters.Contains(iSlot);
+        for (int i = 0; i < m_iVoterCount; i++)
+        {
+            if (m_iVoters[i] == iSlot)
+                return true;
+        }
+
+        return false;
     }
+
     /// <summary>
-    /// Redraws the vote UI for a specific client.
+    /// Redraws the vote UI for a specific client in the active vote pool.
     /// </summary>
-    /// <param name="iSlot">The slot of the client to redraw the vote for.</param>
-    /// <returns>True if the vote UI was redrawn, otherwise false.</returns>
     public bool RedrawVoteToClient(int iSlot)
     {
-        if(VoteController == null)return false;
+        if (VoteController is not { IsValid: true } || !m_bIsVoteInProgress)
+            return false;
 
-        if (!m_bIsVoteInProgress)return false;
+        if (!IsPlayerInVotePool(iSlot))
+            return false;
 
         int myVote = VoteController.VotesCast[iSlot];
-        if(myVote != (int)CastVote.VOTE_UNCAST)
+        if (myVote >= 0 && myVote < 5 && myVote != (int)CastVote.VOTE_UNCAST)
         {
-            VoteController.VoteOptionCount[myVote]--;
+            if (VoteController.VoteOptionCount[myVote] > 0)
+                VoteController.VoteOptionCount[myVote]--;
+
             VoteController.VotesCast[iSlot] = (int)CastVote.VOTE_UNCAST;
             UpdateVoteCounts();
         }
 
         SendVoteStartUM(new RecipientFilter(iSlot));
-
         return true;
     }
+
     /// <summary>
     /// Updates the vote counts and fires a vote changed event.
     /// </summary>
     public void UpdateVoteCounts()
     {
-        if(VoteController == null)return;
-        
+        if (VoteController is not { IsValid: true }) return;
+
         var pEventPtr = NativeAPI.CreateEvent("vote_changed", true);
 
         NativeAPI.SetEventInt(pEventPtr, "vote_option1", VoteController.VoteOptionCount[0]);
@@ -215,33 +271,26 @@ public class CPanoramaVote
 
         NativeAPI.FireEvent(pEventPtr, false);
     }
+
     /// <summary>
     /// Checks if a vote is currently in progress.
     /// </summary>
-    /// <returns>True if a vote is in progress, otherwise false.</returns>
     public bool IsVoteInProgress()
     {
         return m_bIsVoteInProgress;
     }
+
     /// <summary>
-    /// Starts a new Yes/No vote for Specific Players.
+    /// Starts a new Yes/No vote for specific players.
     /// </summary>
-    /// <param name="flDuration">Maximum time to leave the vote active for.</param>
-    /// <param name="iCaller">Player slot of the vote caller. Use VOTE_CALLER_SERVER for 'Server'.</param>
-    /// <param name="sVoteTitle">Translation string to use as the vote message.</param>
-    /// <param name="sDetailStr">Extra string used in some vote translation strings.</param>
-    /// <param name="pFilter">Recipient filter with all the clients who are allowed to participate in the vote.</param>
-    /// <param name="resultCallback">Called when the vote has finished.</param>
-    /// <param name="handler">Called when a menu action is completed.</param>
-    /// <returns>True if the vote was successfully started, otherwise false.</returns>
     public bool SendYesNoVote(float flDuration, int iCaller, string sVoteTitle, string sDetailStr, RecipientFilter pFilter, YesNoVoteResult resultCallback, YesNoVoteHandler? handler = null)
     {
-        if(VoteController == null)
+        if (VoteController is not { IsValid: true })
             return false;
 
         if (m_bIsVoteInProgress)
         {
-            Console.WriteLine($"[Vote Error] A vote is already in progress.");
+            Console.WriteLine("[Vote Error] A vote is already in progress.");
             return false;
         }
 
@@ -253,12 +302,17 @@ public class CPanoramaVote
 
         Reset(VoteController);
 
-        // Log vote start message
         Console.WriteLine($"[Vote Start] Starting a new vote [id:{m_iVoteCount}]. Duration:{flDuration} Caller:{iCaller} NumClients:{pFilter.Count}");
 
         m_bIsVoteInProgress = true;
         CurrentVotefilter = pFilter;
         InitVoters(pFilter);
+
+        if (m_iVoterCount <= 0)
+        {
+            m_bIsVoteInProgress = false;
+            return false;
+        }
 
         VoteController.PotentialVotes = m_iVoterCount;
         VoteController.ActiveIssueIndex = 2;
@@ -275,43 +329,41 @@ public class CPanoramaVote
 
         m_VoteHandler?.Invoke(YesNoVoteAction.VoteAction_Start, 0, 0);
 
-        // Set up a timer to handle the end of the vote after the duration
         int voteNum = m_iVoteCount;
-        new CounterStrikeSharp.API.Modules.Timers.Timer(flDuration, () =>
+        m_VoteTimer = plugin.AddTimer(flDuration, () =>
         {
-            if (voteNum == m_iVoteCount)  // Ensure we don't end the wrong vote
+            m_VoteTimer = null;
+            if (m_bIsVoteInProgress && voteNum == m_iVoteCount)
                 EndVote(YesNoVoteEndReason.VoteEnd_TimeUp);
-        });
+        }, TimerFlags.STOP_ON_MAPCHANGE);
 
         return true;
     }
+
     /// <summary>
-    /// Start a new Yes/No vote for all players
+    /// Starts a new Yes/No vote for active players (T/CT only by default to match warmup vote rules).
     /// </summary>
-    /// <param name="flDuration">Maximum time to leave the vote active for.</param>
-    /// <param name="iCaller">Player slot of the vote caller. Use VOTE_CALLER_SERVER for 'Server'.</param>
-    /// <param name="sVoteTitle">Translation string to use as the vote message.</param>
-    /// <param name="sDetailStr">Extra string used in some vote translation strings.</param>
-    /// <param name="resultCallback">Called when the vote has finished.</param>
-    /// <param name="handler">Called when a menu action is completed.</param>
-    /// <returns>True if the vote was successfully started, otherwise false.</returns>
-    public bool SendYesNoVoteToAll(float flDuration, int iCaller, string sVoteTitle, string sDetailStr, YesNoVoteResult resultCallback, YesNoVoteHandler? handler = null)
+    public bool SendYesNoVoteToAll(float flDuration, int iCaller, string sVoteTitle, string sDetailStr, YesNoVoteResult resultCallback, YesNoVoteHandler? handler = null, bool activeTeamsOnly = true)
     {
         CurrentVotefilter.Clear();
-        foreach(var player in Utilities.GetPlayers().Where(p => p != null && p.IsValid && !p.IsBot && !p.IsHLTV && p.Connected == PlayerConnectedState.Connected))
+
+        foreach (var player in Utilities.GetPlayers())
         {
+            if (player is not { IsValid: true, IsBot: false, IsHLTV: false, Connected: PlayerConnectedState.Connected })
+                continue;
+
+            if (activeTeamsOnly && player.TeamNum is not (2 or 3))
+                continue;
+
             CurrentVotefilter.Add(player);
         }
 
         return SendYesNoVote(flDuration, iCaller, sVoteTitle, sDetailStr, CurrentVotefilter, resultCallback, handler);
     }
-    /// <summary>
-    /// Sends a user message to start the vote.
-    /// </summary>
-    /// <param name="pFilter">Recipient filter with all the clients who are allowed to participate in the vote.</param>
+
     private void SendVoteStartUM(RecipientFilter pFilter)
     {
-        UserMessage voteStart = UserMessage.FromId(346); //CS_UM_VoteStart = 346;
+        UserMessage voteStart = UserMessage.FromId(346); // CS_UM_VoteStart = 346
         voteStart.SetInt("team", -1);
         voteStart.SetInt("player_slot", m_iCurrentVoteCaller);
         voteStart.SetInt("vote_type", -1);
@@ -321,43 +373,55 @@ public class CPanoramaVote
 
         voteStart.Send(pFilter);
     }
-    /// <summary>
-    /// Initializes the voters for the current vote.
-    /// </summary>
-    /// <param name="pFilter">Recipient filter with all the clients who are allowed to participate in the vote.</param>
+
     private void InitVoters(RecipientFilter pFilter)
     {
-        // Reset voter information
         m_iVoterCount = 0;
         for (int i = 0; i < VoteConstants.MAXPLAYERS; i++)
         {
             m_iVoters[i] = -1;
         }
 
-        // Set the voters
-        m_iVoterCount = pFilter.Count;
-        for (int i = 0, j = 0; i < m_iVoterCount; i++)
+        int j = 0;
+        int limit = pFilter.Count < VoteConstants.MAXPLAYERS ? pFilter.Count : VoteConstants.MAXPLAYERS;
+        for (int i = 0; i < limit; i++)
         {
-            if (pFilter[i].Slot != -1)
+            var p = pFilter[i];
+            if (p != null && p.IsValid && p.Slot >= 0 && p.Slot < VoteConstants.MAXPLAYERS)
             {
-                m_iVoters[j] = pFilter[i].Slot;
+                m_iVoters[j] = p.Slot;
                 j++;
             }
         }
+        m_iVoterCount = j;
     }
-    /// <summary>
-    /// Checks if the vote can be closed early based on the number of votes cast.
-    /// </summary>
+
     private void CheckForEarlyVoteClose()
     {
-        if(VoteController == null)return;
+        if (VoteController is not { IsValid: true } || !m_bIsVoteInProgress) return;
+
+        int voteNum = m_iVoteCount;
+        if (m_iVoterCount <= 0)
+        {
+            Server.NextFrame(() =>
+            {
+                if (m_bIsVoteInProgress && voteNum == m_iVoteCount)
+                    EndVote(YesNoVoteEndReason.VoteEnd_Cancelled);
+            });
+            return;
+        }
 
         int votes = VoteController.VoteOptionCount[(int)CastVote.VOTE_OPTION1] + VoteController.VoteOptionCount[(int)CastVote.VOTE_OPTION2];
         if (votes >= m_iVoterCount)
         {
-            Server.NextFrame(() => EndVote(YesNoVoteEndReason.VoteEnd_AllVotes));
+            Server.NextFrame(() =>
+            {
+                if (m_bIsVoteInProgress && voteNum == m_iVoteCount)
+                    EndVote(YesNoVoteEndReason.VoteEnd_AllVotes);
+            });
         }
     }
+
     /// <summary>
     /// Cancels the current vote.
     /// </summary>
@@ -368,16 +432,15 @@ public class CPanoramaVote
 
         EndVote(YesNoVoteEndReason.VoteEnd_Cancelled);
     }
-    /// <summary>
-    /// Ends the current vote with the specified reason.
-    /// </summary>
-    /// <param name="reason">The reason for ending the vote.</param>
+
     private void EndVote(YesNoVoteEndReason reason)
     {
         if (!m_bIsVoteInProgress)
             return;
 
         m_bIsVoteInProgress = false;
+        m_VoteTimer?.Kill();
+        m_VoteTimer = null;
 
         switch (reason)
         {
@@ -392,77 +455,75 @@ public class CPanoramaVote
                 break;
         }
 
-        // Cycle global vote counter
         if (m_iVoteCount == 99)
             m_iVoteCount = 0;
         else
             m_iVoteCount++;
 
-        if (m_VoteHandler != null)
-            m_VoteHandler(YesNoVoteAction.VoteAction_End, (int)reason, 0);
+        YesNoVoteHandler? voteHandler = m_VoteHandler;
+        YesNoVoteResult? voteResult = m_VoteResult;
+        m_VoteHandler = null;
+        m_VoteResult = null;
 
-        if(VoteController == null)
+        if (VoteController is not { IsValid: true })
         {
-            SendVoteFailed(reason);
+            voteHandler?.Invoke(YesNoVoteAction.VoteAction_End, (int)YesNoVoteEndReason.VoteEnd_Cancelled, 0);
+            SendVoteFailed(YesNoVoteEndReason.VoteEnd_Cancelled);
             return;
         }
-        if (m_VoteResult == null || reason == YesNoVoteEndReason.VoteEnd_Cancelled)
+
+        voteHandler?.Invoke(YesNoVoteAction.VoteAction_End, (int)reason, 0);
+
+        if (voteResult == null || reason == YesNoVoteEndReason.VoteEnd_Cancelled)
         {
-            SendVoteFailed(reason);
             VoteController.ActiveIssueIndex = -1;
+            SendVoteFailed(reason);
             return;
         }
-        
-        YesNoVoteInfo info = new YesNoVoteInfo();
-        info.num_clients = m_iVoterCount;
-        info.yes_votes = VoteController!.VoteOptionCount[(int)CastVote.VOTE_OPTION1];
-        info.no_votes = VoteController!.VoteOptionCount[(int)CastVote.VOTE_OPTION2];
-        info.num_votes = info.yes_votes + info.no_votes;
 
-        for (int i = 0; i < CurrentVotefilter.Count; i++)
+        m_VoteInfo.clientInfo.Clear();
+        m_VoteInfo.num_clients = m_iVoterCount;
+        m_VoteInfo.yes_votes = VoteController.VoteOptionCount[(int)CastVote.VOTE_OPTION1];
+        m_VoteInfo.no_votes = VoteController.VoteOptionCount[(int)CastVote.VOTE_OPTION2];
+        m_VoteInfo.num_votes = m_VoteInfo.yes_votes + m_VoteInfo.no_votes;
+
+        for (int i = 0; i < m_iVoterCount; i++)
         {
-            if (i < m_iVoterCount)
+            int voterSlot = m_iVoters[i];
+            if (voterSlot >= 0 && voterSlot < VoteConstants.MAXPLAYERS)
             {
-                //info.clientInfo[i, VOTEINFO_CLIENT_SLOT] = m_iVoters[i];
-                //info.clientInfo[i, VOTEINFO_CLIENT_ITEM] = VoteController!.VotesCast[m_iVoters[i]];
-                info.clientInfo[i] = (m_iVoters[i], VoteController!.VotesCast[m_iVoters[i]]);
+                m_VoteInfo.clientInfo[i] = (voterSlot, VoteController.VotesCast[voterSlot]);
             }
             else
             {
-                //info.clientInfo[i, VOTEINFO_CLIENT_SLOT] = -1;
-                //info.clientInfo[i, VOTEINFO_CLIENT_ITEM] = -1;
-                info.clientInfo[i] = (-1, -1);
+                m_VoteInfo.clientInfo[i] = (-1, -1);
             }
         }
 
-        bool passed = m_VoteResult(info);
+        // 投票結算完成，歸零引擎狀態避免影響後續投票
+        VoteController.ActiveIssueIndex = -1;
+
+        bool passed = voteResult(m_VoteInfo);
         if (passed)
             SendVotePassed("#SFUI_vote_passed_panorama_vote", "Vote Passed!");
         else
             SendVoteFailed(reason);
     }
-    /// <summary>
-    /// Sends a user message indicating that the vote failed.
-    /// </summary>
+
     private void SendVoteFailed(YesNoVoteEndReason reason)
     {
-        UserMessage voteFailed = UserMessage.FromId(348); //CS_UM_VoteFailed = 348;
-
+        UserMessage voteFailed = UserMessage.FromId(348); // CS_UM_VoteFailed = 348
         voteFailed.SetInt("team", -1);
         voteFailed.SetInt("reason", (int)reason);
 
         RecipientFilter pFilter = new RecipientFilter();
         pFilter.AddAllPlayers();
-        
         voteFailed.Send(pFilter);
-        
     }
-    /// <summary>
-    /// Sends a user message indicating that the vote passed.
-    /// </summary>
+
     private void SendVotePassed(string disp_str = "#SFUI_Vote_None", string details_str = "")
     {
-        UserMessage votePass = UserMessage.FromId(347); //CS_UM_VotePass = 347;
+        UserMessage votePass = UserMessage.FromId(347); // CS_UM_VotePass = 347
         votePass.SetInt("team", -1);
         votePass.SetInt("vote_type", 2);
         votePass.SetString("disp_str", disp_str);
@@ -470,42 +531,48 @@ public class CPanoramaVote
 
         RecipientFilter pFilter = new RecipientFilter();
         pFilter.AddAllPlayers();
-
         votePass.Send(pFilter);
     }
+
     private void RegisterCommands(BasePlugin basePlugin)
     {
         basePlugin.AddCommand("css_cancelvote", "Cancel the current vote.", OnCancelVoteCMD);
         basePlugin.AddCommand("css_revote", "Change your vote in the ongoing vote.", OnReVoteCMD);
     }
+
     [RequiresPermissions("@css/root")]
-    public void OnCancelVoteCMD(CCSPlayerController? player, CommandInfo info) 
+    public void OnCancelVoteCMD(CCSPlayerController? player, CommandInfo info)
     {
-        if(player == null || !player.IsValid)
-            return;
-            
-        if(!m_bIsVoteInProgress)
-        {
-            player.PrintToChat($" {ChatColors.DarkRed}No vote is currently in progress.");
-            return;
-        }
-        Console.WriteLine($"[Vote Cancel] Vote has been cancelled.");
-        CancelVote();
-        
-    }
-    public void OnReVoteCMD(CCSPlayerController? player, CommandInfo info) 
-    {
-        if(player == null || !player.IsValid)
+        if (player == null || !player.IsValid)
             return;
 
-        if(!m_bIsVoteInProgress)
+        if (!m_bIsVoteInProgress)
         {
             player.PrintToChat($" {ChatColors.DarkRed}No vote is currently in progress.");
             return;
         }
-        
+
+        Console.WriteLine("[Vote Cancel] Vote has been cancelled.");
+        CancelVote();
+    }
+
+    public void OnReVoteCMD(CCSPlayerController? player, CommandInfo info)
+    {
+        if (player == null || !player.IsValid)
+            return;
+
+        if (!m_bIsVoteInProgress)
+        {
+            player.PrintToChat($" {ChatColors.DarkRed}No vote is currently in progress.");
+            return;
+        }
+
+        if (!IsPlayerInVotePool(player.Slot))
+        {
+            player.PrintToChat($" {ChatColors.DarkRed}You are not eligible to vote in the current vote.");
+            return;
+        }
+
         RedrawVoteToClient(player.Slot);
     }
-
 }
-
