@@ -54,6 +54,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
     private double _lastShuffleVoteTime = -9999.0;
 
     private bool _isMapChanging = false;
+    private bool _isShuffleEnabled = false;
     private CounterStrikeSharp.API.Modules.Timers.Timer? _mapChangeTimer = null;
 
     // 修正：依玩家 Slot 暫存 .rtv 參數，避免將未過濾的玩家聊天字串拼入 Server.ExecuteCommand（徹底防堵指令注入）
@@ -75,6 +76,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
     {
         voteHandler = new CPanoramaVote(this);
         _isMapChanging = false;
+        _isShuffleEnabled = false;
         _currentVoteType = VoteType.None;
         _mapChangeTimer = null;
         Array.Clear(_pendingRtvArgs);
@@ -104,6 +106,8 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
         {
             if (GetGameRules() is { WarmupPeriod: false })
             {
+                _isShuffleEnabled = false;
+
                 if (_currentVoteType != VoteType.None)
                 {
                     voteHandler.CancelVote();
@@ -129,6 +133,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
             _mapChangeTimer?.Kill();
             _mapChangeTimer = null;
             _isMapChanging = false;
+            _isShuffleEnabled = false;
             _currentVoteType = VoteType.None;
             _lastMapVoteTime = -9999.0;
             _lastShuffleVoteTime = -9999.0;
@@ -154,6 +159,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
 
         _currentVoteType = VoteType.None;
         _isMapChanging = false;
+        _isShuffleEnabled = false;
         _cachedGameRulesProxy = null;
         Array.Clear(_pendingRtvArgs);
     }
@@ -383,6 +389,18 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
             return false;
         }
 
+        if (requestedType == VoteType.Shuffle && _isShuffleEnabled)
+        {
+            player.PrintToChat($" {Prefix} {ChatColors.Lime}目 前 已 開 啟 隨 機 分 隊{ChatColors.White}，取 消 請 輸 入 {ChatColors.Yellow}.vote unshuffle{ChatColors.White}");
+            return false;
+        }
+
+        if (requestedType == VoteType.Unshuffle && !_isShuffleEnabled)
+        {
+            player.PrintToChat($" {Prefix} {ChatColors.Yellow}目 前 尚 未 開 啟 隨 機 分 隊{ChatColors.White}，無 需 取 消");
+            return false;
+        }
+
         int activePlayerCount = GetActivePlayerCount();
         if (activePlayerCount < Config.MinPlayersRequired)
         {
@@ -453,6 +471,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
             }
             else if (_currentVoteType == VoteType.Shuffle)
             {
+                _isShuffleEnabled = true;
                 Server.PrintToChatAll($" {Prefix} 投 票 通 過「 {ChatColors.Lime}已 開 啟 隨 機 隊 伍 分 配 {ChatColors.Default}」 將 自 動 洗 牌");
 
                 foreach (var p in Utilities.GetPlayers())
@@ -467,6 +486,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
             }
             else if (_currentVoteType == VoteType.Unshuffle)
             {
+                _isShuffleEnabled = false;
                 Server.PrintToChatAll($" {Prefix} 投 票 通 過「 {ChatColors.LightRed}已 取 消 隨 機 隊 伍 分 配 {ChatColors.Default}」 維 持 隊 伍 不 變");
 
                 foreach (var p in Utilities.GetPlayers())
@@ -480,6 +500,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
                 Server.ExecuteCommand("css_unshuffle");
             }
 
+            RefreshVoteCooldown(_currentVoteType);
             _currentVoteType = VoteType.None;
             return true;
         }
@@ -496,6 +517,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
                 Server.PrintToChatAll($" {Prefix} {ChatColors.Lime}換 圖 投 票{ChatColors.White} 失 敗，將 維 持 當 前 地 圖");
             }
 
+            RefreshVoteCooldown(_currentVoteType);
             _currentVoteType = VoteType.None;
             return false;
         }
@@ -513,6 +535,10 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
             case YesNoVoteAction.VoteAction_End:
                 if ((YesNoVoteEndReason)param1 == YesNoVoteEndReason.VoteEnd_Cancelled)
                 {
+                    if (_currentVoteType != VoteType.None)
+                    {
+                        RefreshVoteCooldown(_currentVoteType);
+                    }
                     Server.PrintToChatAll($" {Prefix} {ChatColors.Orange}投 票 已 被 系 統 取 消");
                     _currentVoteType = VoteType.None;
                 }
@@ -521,6 +547,18 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
     }
 
     #region Helpers
+    private void RefreshVoteCooldown(VoteType voteType)
+    {
+        if (voteType == VoteType.MapChange)
+        {
+            _lastMapVoteTime = Server.CurrentTime;
+        }
+        else if (voteType == VoteType.Shuffle || voteType == VoteType.Unshuffle)
+        {
+            _lastShuffleVoteTime = Server.CurrentTime;
+        }
+    }
+
     private CCSGameRules? GetGameRules()
     {
         if (_cachedGameRulesProxy is { IsValid: true, GameRules: not null })
