@@ -437,7 +437,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
 
         if (requestedType == VoteType.Shuffle && _isShuffleEnabled)
         {
-            player.PrintToChat($" {Prefix} {ChatColors.Lime}目 前 已 開 啟 隨 機 分 隊{ChatColors.White}，不 需 重 複 投 票（取 消 請 輸 入 {ChatColors.Yellow}.vote unshuffle{ChatColors.White}）");
+            player.PrintToChat($" {Prefix} {ChatColors.Lime}目 前 已 開 啟 隨 機 分 隊{ChatColors.White}，取 消 請 輸 入 {ChatColors.Yellow}.vote unshuffle{ChatColors.White}");
             return false;
         }
 
@@ -502,7 +502,7 @@ public partial class SLAYER_PanoramaVote : BasePlugin, IPluginConfig<PanoramaVot
                 string mapCmd = _targetMap;
                 _mapChangeTimer?.Kill();
                 // 修正：對齊公告為 5 秒、加上 STOP_ON_MAPCHANGE，且若中止換圖確實歸零 _isMapChanging
-                _mapChangeTimer = AddTimer(5.0f, () =>
+                _mapChangeTimer = AddTimer(7.0f, () =>
                 {
                     _mapChangeTimer = null;
                     if (GetGameRules() is { WarmupPeriod: true })
